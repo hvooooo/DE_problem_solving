@@ -1,3 +1,4 @@
+import time
 import requests
 import argparse
 import numpy as np
@@ -5,13 +6,15 @@ import pandas as pd
 import datetime as dt
 import matplotlib.pyplot as plt
 from typing import Tuple
+import sys
+import logging
 
 API_BASE_URL = "https://wikimedia.org/api/rest_v1/metrics"
 TOP_ENDPOINT = "pageviews/top"
 TOP_ARGS = "{project}/{access}/{year}/{month}/{day}"
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args() -> tuple[dt.datetime, dt.datetime]:
     """Parse start and end dates from CLI"""
 
     parser = argparse.ArgumentParser(description="Process start and end dates.")
@@ -19,23 +22,56 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("end", type=str, help="The end date in YYYYMMDD format")
 
     args = parser.parse_args()
-    return args
+    return validate_and_order_dates(args.start, args.end)
 
 
-def __api__(end_point: str, args: str, api_url: str = API_BASE_URL) -> dict:
+def validate_and_order_dates(start_str: str, end_str: str) -> tuple[dt.datetime, dt.datetime]:
+    """Validate date format and swap if start > end"""
+
+    try:
+        start_date = dt.datetime.strptime(start_str, "%Y%m%d")
+        end_date = dt.datetime.strptime(end_str, "%Y%m%d")
+    except ValueError:
+        logging.error("Dates must be in YYYYMMDD format, e.g. 20230101")
+        sys.exit(1)
+
+    if start_date > end_date:
+        logging.warning("Start date is after end date, swapping them.")
+        start_date, end_date = end_date, start_date
+    return start_date, end_date
+
+
+def __api__(end_point: str, args: str, api_url: str = API_BASE_URL, max_retries: int = 5) -> dict | None:
     """Generic API request"""
 
     url = "/".join([api_url, end_point, args])
-    response = requests.get(url, headers={"User-Agent": "wiki parcer"})
-    if response.status_code == 200:
-        return response.json()
-    else:
-        pass
+
+    for attempt in range(max_retries):
+        try:
+            response = requests.get(url, headers={"User-Agent": "wiki parcer"})
+            if response.status_code == 200:
+                return response.json()
+            else:
+                logging.warning(f"API request failed with status {response.status_code} for URL: {url}")
+
+        except requests.RequestException as e:
+            logging.error(f"Request failed on attempt {attempt + 1}: {e}")
+
+        time.sleep(2 ** attempt)
+
+    logging.error(f"Failed to get data from API after {max_retries} attempts.")
+    return None
 
 
-def get_top_wiki_articles(project: str, year: str, month: str, day: str, access: str = "all-access") -> dict:
+def get_top_wiki_articles(project: str, date: dt.datetime, access: str = "all-access") -> dict:
     """Fetch top articles for a given date"""
-    args = TOP_ARGS.format(project=project, access=access, year=year, month=month, day=day)
+    args = TOP_ARGS.format(
+        project=project,
+        access=access,
+        year=date.strftime("%Y"),
+        month=date.strftime("%m"),
+        day=date.strftime("%d")
+    )
     return __api__(TOP_ENDPOINT, args)
 
 
@@ -44,18 +80,24 @@ def collect_data(start_date: dt.datetime, end_date: dt.datetime) -> pd.DataFrame
 
     delta = dt.timedelta(days=1)
     df_list = []
+    current_date = start_date
 
-    while start_date <= end_date:
-        year = str(start_date.year)
-        month = str(start_date.month)
-        day = str(start_date.day)
+    while current_date <= end_date:
+        data = get_top_wiki_articles(project="en.wikipedia", date=current_date)
+        if data and "items" in data and data["items"]:
+            articles = pd.DataFrame(data["items"][0]["articles"])
+            articles["date"] = current_date
+            df_list.append(articles)
 
-        data = get_top_wiki_articles("en.wikipedia", year, month, day)
-        data = pd.DataFrame(data["items"][0]["articles"])
-        data["date"] = f"{year}{month}{day}"
+        else:
+            logging.warning(f"No data for date {current_date.strftime('%Y-%m-%d')}")
 
-        df_list.append(data)
-        start_date += delta
+        current_date += delta
+
+    if not df_list:
+        logging.error("No data collected for the given date range")
+        sys.exit(1)
+
     return pd.concat(df_list, ignore_index=True)
 
 
@@ -129,9 +171,7 @@ def plot_data(df_top_articles: pd.DataFrame, mean_views: int, max_views: int, un
 
 
 def main():
-    args = parse_args()
-    start_date = dt.datetime.strptime(args.start, "%Y%m%d")
-    end_date = dt.datetime.strptime(args.end, "%Y%m%d")
+    start_date, end_date = parse_args()
 
     df = collect_data(start_date, end_date)
     df = fill_missing_dates(df)
